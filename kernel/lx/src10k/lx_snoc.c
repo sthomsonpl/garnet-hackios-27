@@ -104,6 +104,53 @@ ath10k_err(struct ath10k *ar, const char *format, ...)
 	va_end(list);
 }
 
+/*
+ * Linux's ath10k/debug.c is deliberately not in lx/build.sh's DRIVER list:
+ * its logging entry points are implemented here instead. The core and SNOC
+ * still call these four diagnostic functions even without DEBUGFS. Provide
+ * the diagnostics in this glue, without pulling in Linux's debugfs/trace code.
+ */
+void
+ath10k_debug_print_hwfw_info(struct ath10k *ar)
+{
+	const char *name = ar->hw_params.name;
+
+	ath10k_info(ar, "hardware %s target 0x%08x chip_id 0x%08x firmware api %d\n",
+	    name != NULL ? name : "unknown", (unsigned)ar->target_version,
+	    (unsigned)ar->bus_param.chip_id, ar->fw_api);
+	if (ar->hw != NULL && ar->hw->wiphy != NULL) {
+		ath10k_info(ar, "firmware version %s\n", ar->hw->wiphy->fw_version);
+	}
+}
+
+void
+ath10k_debug_print_board_info(struct ath10k *ar)
+{
+	if (ar->id.bmi_ids_valid) {
+		ath10k_info(ar, "board api %d bmi chip %u board %u\n", ar->bd_api,
+		    (unsigned)ar->id.bmi_chip_id, (unsigned)ar->id.bmi_board_id);
+	} else {
+		ath10k_info(ar, "board api %d bmi ids unavailable\n", ar->bd_api);
+	}
+}
+
+void
+ath10k_debug_print_boot_info(struct ath10k *ar)
+{
+	ath10k_info(ar, "htt-ver %u.%u wmi-op %u htt-op %u max-sta %d\n",
+	    (unsigned)ar->htt.target_version_major, (unsigned)ar->htt.target_version_minor,
+	    (unsigned)ar->normal_mode_fw.fw_file.wmi_op_version,
+	    (unsigned)ar->normal_mode_fw.fw_file.htt_op_version, ar->max_num_stations);
+}
+
+void
+ath10k_print_driver_info(struct ath10k *ar)
+{
+	ath10k_debug_print_hwfw_info(ar);
+	ath10k_debug_print_board_info(ar);
+	ath10k_debug_print_boot_info(ar);
+}
+
 void
 __ath10k_dbg(struct ath10k *ar, enum ath10k_debug_mask mask, const char *format, ...)
 {

@@ -1,33 +1,12 @@
-name: Build HackiOS Garnet Dual-Boot (iOS 27.2)
+name: Validate Goodix PR (Garnet dual-boot)
 
 on:
+  push:
+    branches: [test/goodix-pr-build]
   workflow_dispatch:
-    inputs:
-      release_type:
-        description: 'Release channel (release = v1/v2/..., prerelease = pre-1/pre-2/...)'
-        type: choice
-        required: true
-        default: 'release'
-        options:
-          - release
-          - prerelease
-      rebuild_root:
-        description: 'Rebuild root26-darwin.apfs (auto = rebuild only on rootfs/userland/firmware changes)'
-        type: choice
-        required: false
-        default: 'auto'
-        options:
-          - auto
-          - 'true'
-          - 'false'
-      notes:
-        description: 'Release notes body (shown verbatim on the GitHub Release)'
-        type: string
-        required: false
-        default: 'Initial build'
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   IPSW_URL: 'https://updates.cdn-apple.com/2026FallFCS/22a2de9b-5ef9-44b7-9ace-62f861167fd8/iPhone12,1_27.2_24B119_Restore.ipsw'
@@ -36,8 +15,8 @@ env:
 
 jobs:
   build:
-    name: Build Garnet Dual-Boot Module & Release
-    runs-on: bp-ubuntu-latest-x64-4x
+    name: Build Garnet Dual-Boot Module (validation artifact)
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
 
     steps:
@@ -59,66 +38,15 @@ jobs:
         id: root-plan
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REBUILD_INPUT: ${{ github.event.inputs.rebuild_root || 'auto' }}
         run: |
           set -euo pipefail
-          PREV_TAG=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
-            -q '.[] | select((.draft | not) and ((.assets | map(.name)) | (index("root26-darwin.apfs") != null and index("DeviceTree.bin") != null))) | "\(.published_at) \(.tag_name)"' \
-            2>/dev/null | sort | tail -n 1 | awk '{print $2}' || true)
-          echo "prev_tag=${PREV_TAG}" >> "$GITHUB_OUTPUT"
+          # Validate the PR's exact touchscreen driver with the known-good build toolchain.
+          # Reuse the exact upstream v1 userland/identity; never rebuild with unavailable fork secrets.
+          echo "prev_tag=v1" >> "$GITHUB_OUTPUT"
+          echo "need_root=false" >> "$GITHUB_OUTPUT"
 
-          if [ "$REBUILD_INPUT" = "true" ]; then
-            echo "Forced root26-darwin.apfs rebuild (rebuild_root=true)"
-            echo "need_root=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          if [ "$REBUILD_INPUT" = "false" ]; then
-            if [ -z "$PREV_TAG" ]; then
-              echo "ERROR: rebuild_root=false requested, but no Release in ${GITHUB_REPOSITORY} has root26-darwin.apfs + DeviceTree.bin." >&2
-              exit 1
-            fi
-            echo "Reusing root26-darwin.apfs from ${PREV_TAG} (rebuild_root=false)"
-            echo "need_root=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          if [ -z "$PREV_TAG" ]; then
-            echo "No previous root26-darwin.apfs Release found in ${GITHUB_REPOSITORY}; rebuilding."
-            echo "need_root=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          BASE=""
-          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [ -n "${{ github.event.before }}" ] && [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
-            BASE="${{ github.event.before }}"
-          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
-            BASE="HEAD~1"
-          fi
-
-          if [ -z "$BASE" ]; then
-            echo "No base commit available for diff; reusing ${PREV_TAG}."
-            echo "need_root=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          CHANGED=$(git diff --name-only "$BASE" HEAD -- \
-            'components/metal/' \
-            'userland/' \
-            'darwin/userland/' \
-            'darwin/tools/' \
-            'firmware/garnet/' \
-            'arch/arm64/tools/pacstrip.c' \
-            'build.config.darwin27' || true)
-
-          if [ -n "$CHANGED" ]; then
-            echo "Rootfs/userland inputs changed since ${BASE}:"
-            echo "$CHANGED"
-            echo "need_root=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "No rootfs/userland changes since ${BASE}; reusing ${PREV_TAG}."
-            echo "need_root=false" >> "$GITHUB_OUTPUT"
-          fi
+      - name: Run Goodix host tests
+        run: python3 tests/garnet_goodix_host.py
 
       - name: Install system build dependencies
         env:
@@ -138,14 +66,17 @@ jobs:
           if [ "$NEED_ROOT" = "true" ]; then
             PKGS+=(meson ninja-build liblzfse1 libarchive-tools libplist-dev pkg-config)
           fi
+          installed=false
           for attempt in 1 2 3; do
             if $SUDO timeout 240 apt-get update -q &&
                $SUDO timeout 240 apt-get install -y -q "${PKGS[@]}"; then
+              installed=true
               break
             fi
             echo "apt-get attempt $attempt failed; retrying..."
             sleep $((attempt * 15))
           done
+          test "$installed" = true
           $SUDO rm -rf /var/lib/apt/lists/* || true
           $SUDO ln -sf /usr/lib/x86_64-linux-gnu/libtinfo.so.6 /usr/lib/x86_64-linux-gnu/libtinfo.so.5 || true
 
@@ -330,7 +261,7 @@ jobs:
           cp "$DARWIN_FW/DeviceTree.bin" dist/userland/DeviceTree.bin
           ls -lh dist/userland/root26-darwin.apfs dist/userland/DeviceTree.bin
 
-      - name: Reuse root26-darwin.apfs from previous Release in this repo
+      - name: Reuse verified root26-darwin.apfs from upstream v1
         if: steps.root-plan.outputs.need_root != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -338,17 +269,19 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist/userland
-          echo "Downloading root26-darwin.apfs + DeviceTree.bin from ${GITHUB_REPOSITORY}@${PREV_TAG}"
-          gh release download "$PREV_TAG" -R "$GITHUB_REPOSITORY" \
+          echo "Downloading root26-darwin.apfs + DeviceTree.bin from JosephMontfort/garnet-hackios-27@${PREV_TAG}"
+          gh release download "$PREV_TAG" -R JosephMontfort/garnet-hackios-27 \
             -p "root26-darwin.apfs" -p "DeviceTree.bin" --dir dist/userland --clobber
           test -s dist/userland/root26-darwin.apfs
           test -s dist/userland/DeviceTree.bin
+          printf '%s  %s\n' \
+            662fcb39f2d8c7c0346a140e421bf67cc05300011c0532c6222847eadd5bbf28 dist/userland/root26-darwin.apfs \
+            abece0d87aad2f469d6b6e71df25d52794ecc808832512c91a1ffbfe8e57025e dist/userland/DeviceTree.bin | sha256sum -c -
           ls -lh dist/userland/root26-darwin.apfs dist/userland/DeviceTree.bin
 
       - name: Pack garnet-ios27-dualboot.img and KernelSU module zip
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TYPE_IN: ${{ github.event.inputs.release_type || 'release' }}
         run: |
           set -euo pipefail
           mkdir -p dist/xnuloader dist/prebuilt dist/userland
@@ -398,33 +331,16 @@ jobs:
           assert not missing, f"missing XNUP entries: {missing}"
           cmdline = entries["cmdline"].rstrip(b"\0").decode("utf-8", "replace")
           assert "cpus=8" in cmdline and "ufs=2" in cmdline, f"unexpected cmdline: {cmdline}"
+          assert "touch_goodix=1" not in cmdline.split(), "Default must remain FocalTech; opt in from WebUI"
           print("Verified XNUP entries:", sorted(entries))
           print("Verified misc_bcb: v1 present")
           print("Verified cmdline:", cmdline)
           PY
 
-          # Compute sequential release tag/title/zip name before packing so asset filename matches tag.
-          RELEASE_TYPE="${RELEASE_TYPE_IN:-prerelease}"
-          if [ "$RELEASE_TYPE" != "release" ] && [ "$RELEASE_TYPE" != "prerelease" ]; then
-            RELEASE_TYPE="prerelease"
-          fi
-          EXISTING_TAGS=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" -q '.[].tag_name' 2>/dev/null || true)
+          # Artifact-only test build: use original ZIP naming convention; create no Git tag.
           ZIP_VER=$(sed -n 's/^version=//p' dualboot-module/module.prop | head -n 1 | tr -d '[:space:]')
           [ -n "$ZIP_VER" ] || ZIP_VER="$MODULE_VERSION"
-
-          if [ "$RELEASE_TYPE" = "release" ]; then
-            LAST_N=$(printf '%s\n' "$EXISTING_TAGS" | awk '/^v[0-9]+$/ { v=substr($0, 2)+0; if (v > m) m=v } END { print m+0 }')
-            NEXT_N=$((LAST_N + 1))
-            REL_TAG="v${NEXT_N}"
-            REL_TITLE="HackiOS Garnet v${NEXT_N}"
-            ZIP_NAME="HackiOS-Garnet-DualBoot-${ZIP_VER}-v${NEXT_N}.zip"
-          else
-            LAST_N=$(printf '%s\n' "$EXISTING_TAGS" | awk '/^pre-[0-9]+$/ { v=substr($0, 5)+0; if (v > m) m=v } END { print m+0 }')
-            NEXT_N=$((LAST_N + 1))
-            REL_TAG="pre-${NEXT_N}"
-            REL_TITLE="HackiOS Garnet Pre-release ${NEXT_N}"
-            ZIP_NAME="HackiOS-Garnet-DualBoot-${ZIP_VER}-pre.${NEXT_N}.zip"
-          fi
+          ZIP_NAME="HackiOS-Garnet-DualBoot-${ZIP_VER}-pre.${GITHUB_RUN_NUMBER}.zip"
 
           # Build ONE ready-to-flash KernelSU module zip containing ONLY required runtime files + dualboot image
           MOD_STAGE="$RUNNER_TEMP/ksu-mod"
@@ -437,46 +353,16 @@ jobs:
             META-INF module.prop action.sh uninstall.sh system webroot garnet-ios27-dualboot.img boot_img.epoch)
           rm -rf "$MOD_STAGE"
 
-          {
-            echo "zip_name=$ZIP_NAME"
-            echo "rel_tag=$REL_TAG"
-            echo "rel_title=$REL_TITLE"
-            echo "rel_type=$RELEASE_TYPE"
-          } >> "$GITHUB_ENV"
-          echo "Release plan: type=${RELEASE_TYPE} tag=${REL_TAG} title='${REL_TITLE}' zip=${ZIP_NAME}"
+          echo "Artifact ZIP: ${ZIP_NAME}"
           echo "=== Module ZIP contents ==="
           unzip -l "dist/release/$ZIP_NAME"
           ls -lh "dist/release/$ZIP_NAME"
           sha256sum "dist/release/$ZIP_NAME" dist/garnet-ios27-dualboot.img
 
-      - name: Publish GitHub Release (no Actions artifacts)
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NEED_ROOT: ${{ steps.root-plan.outputs.need_root }}
-          EXTRA_NOTES: ${{ github.event.inputs.notes }}
-        run: |
-          set -euo pipefail
-          if [ -z "$(printf '%s' "${EXTRA_NOTES:-}" | tr -d '[:space:]')" ]; then
-            NOTES="Initial build"
-          else
-            NOTES="$EXTRA_NOTES"
-          fi
+      - name: Upload validation module artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: garnet-goodix-pr-validation
+          path: dist/release/*.zip
+          if-no-files-found: error
 
-          ASSETS=("dist/release/${zip_name}")
-          if [ "$NEED_ROOT" = "true" ]; then
-            ASSETS+=(dist/userland/root26-darwin.apfs dist/userland/DeviceTree.bin)
-          fi
-
-          PRERELEASE_ARGS=()
-          if [ "${rel_type}" = "prerelease" ]; then
-            PRERELEASE_ARGS+=(--prerelease)
-          else
-            PRERELEASE_ARGS+=(--prerelease=false)
-          fi
-
-          gh release create "${rel_tag}" \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "${rel_title}" \
-            --notes "$NOTES" \
-            "${PRERELEASE_ARGS[@]}" \
-            "${ASSETS[@]}"
