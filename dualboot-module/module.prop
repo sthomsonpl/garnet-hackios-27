@@ -1,6 +1,6 @@
 id=hakios_garnet_dualboot
-name=HackiOS Garnet Dual-Boot Manager
-version=v1.0
-versionCode=100
-author=@montfort_1607
-description=PC-free recovery dual-boot for POCO X6 5G / Redmi Note 13 Pro 5G (garnet)
+name=HackiOS Garnet Dual-Boot Manager (Goodix experiment)
+version=v1.0-goodix-exp1
+versionCode=101
+author=@montfort_1607 (Goodix adaptation: sthomsonpl)
+description=Experimental GT9916S CSOT touch support for Redmi Note 13 Pro 5G (garnet); not hardware-verified
