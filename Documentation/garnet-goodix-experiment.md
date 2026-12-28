@@ -1,0 +1,44 @@
+# Garnet GT9916S CSOT experiment 1
+
+Status: host-tested, not verified on hardware. This is a separate branch, not a
+replacement for upstream FocalTech builds.
+
+Android evidence from the target phone:
+- `spi1.0`, `spi:gt9916S`, bound driver `gtx8_spi`
+- `/soc/spi@a8c000/n16-touch@0`: both Goodix and FocalTech compatible strings
+- GPIO 98 interrupt, GPIO 96 reset, SPI max 12 MHz
+- panel dimensions 1220 x 2712; common AVDD/IOVDD supplies in the DT node
+- firmware/config names: `goodix_firmware_CSOT.bin`, `goodix_cfg_group_CSOT.bin`
+
+The kernel's `touch_goodix=1` boot argument selects Goodix before any FT3683G
+probe. Default without the argument remains FocalTech. The experimental module
+packs the argument automatically and uses the existing Garnet QUP1 SE3 clock,
+SPI/GPI DMA, GPIO and power setup (6 MHz, with FIFO/bitbang fallback). The shared
+supplies are inferred from the Android DT and existing board description, not
+independently measured.
+
+The first version uses the resident controller firmware, reads and validates
+Berlin-D firmware version and v1/v2 IC info, accepts 8-byte finger reports and
+acknowledges events. It does not write firmware or panel config, service firmware
+requests, or implement stylus, FOD or gesture functionality. Unexpected formats
+are rejected. A 250 ms lost-report watchdog prevents stuck contacts; automatic
+controller reset/recovery is disabled by default for Goodix.
+
+Host tests: `python3 tests/garnet_goodix_host.py` (C compiler + UBSan required).
+They compile and execute the actual protocol and runtime sections against a fake SPI bus.
+They are not a full XNU build or a hardware test.
+
+Build: the branch-specific workflow builds the kernel and loader, reuses
+SHA-256-pinned upstream v1 root/identity assets, embeds the Goodix boot argument,
+and publishes the resulting ZIP as both an Actions artifact and a prerelease.
+Check Actions status before considering installing it.
+
+Before testing: retain the known-good module, Android recovery/boot restore
+procedure and a copy of any critical data. Do not flash a standalone boot image
+to Android boot partitions. If the experimental build boots but touch fails,
+capture logs containing `garnet-goodix:` and `ft3683g:`. Useful first lines:
+selected controller, ROM/PID, IC-info version and length, report address,
+firmware requests, and health counters. Do not upload proprietary firmware here.
+
+References: existing `drivers/board/goodix.c`, Garnet board.dts, and
+https://github.com/goodix/goodix_ts_berlin (Berlin-D wire format).
