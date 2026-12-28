@@ -1,13 +1,15 @@
-name: Build HackiOS Garnet Dual-Boot (iOS 27.2)
+name: Build experimental Garnet Goodix dual-boot (iOS 27.2)
 
 on:
+  push:
+    branches: [feat/goodix-gt9916s-csot]
   workflow_dispatch:
     inputs:
       release_type:
         description: 'Release channel (release = v1/v2/..., prerelease = pre-1/pre-2/...)'
         type: choice
         required: true
-        default: 'release'
+        default: 'prerelease'
         options:
           - release
           - prerelease
@@ -37,7 +39,7 @@ env:
 jobs:
   build:
     name: Build Garnet Dual-Boot Module & Release
-    runs-on: bp-ubuntu-latest-x64-4x
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
 
     steps:
@@ -62,63 +64,13 @@ jobs:
           REBUILD_INPUT: ${{ github.event.inputs.rebuild_root || 'auto' }}
         run: |
           set -euo pipefail
-          PREV_TAG=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
-            -q '.[] | select((.draft | not) and ((.assets | map(.name)) | (index("root26-darwin.apfs") != null and index("DeviceTree.bin") != null))) | "\(.published_at) \(.tag_name)"' \
-            2>/dev/null | sort | tail -n 1 | awk '{print $2}' || true)
-          echo "prev_tag=${PREV_TAG}" >> "$GITHUB_OUTPUT"
+          # This branch changes only the XNU touchscreen driver and the boot argument.
+          # Reuse the exact upstream v1 userland/identity; never rebuild with unavailable fork secrets.
+          echo "prev_tag=v1" >> "$GITHUB_OUTPUT"
+          echo "need_root=false" >> "$GITHUB_OUTPUT"
 
-          if [ "$REBUILD_INPUT" = "true" ]; then
-            echo "Forced root26-darwin.apfs rebuild (rebuild_root=true)"
-            echo "need_root=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          if [ "$REBUILD_INPUT" = "false" ]; then
-            if [ -z "$PREV_TAG" ]; then
-              echo "ERROR: rebuild_root=false requested, but no Release in ${GITHUB_REPOSITORY} has root26-darwin.apfs + DeviceTree.bin." >&2
-              exit 1
-            fi
-            echo "Reusing root26-darwin.apfs from ${PREV_TAG} (rebuild_root=false)"
-            echo "need_root=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          if [ -z "$PREV_TAG" ]; then
-            echo "No previous root26-darwin.apfs Release found in ${GITHUB_REPOSITORY}; rebuilding."
-            echo "need_root=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          BASE=""
-          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [ -n "${{ github.event.before }}" ] && [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
-            BASE="${{ github.event.before }}"
-          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
-            BASE="HEAD~1"
-          fi
-
-          if [ -z "$BASE" ]; then
-            echo "No base commit available for diff; reusing ${PREV_TAG}."
-            echo "need_root=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          CHANGED=$(git diff --name-only "$BASE" HEAD -- \
-            'components/metal/' \
-            'userland/' \
-            'darwin/userland/' \
-            'darwin/tools/' \
-            'firmware/garnet/' \
-            'arch/arm64/tools/pacstrip.c' \
-            'build.config.darwin27' || true)
-
-          if [ -n "$CHANGED" ]; then
-            echo "Rootfs/userland inputs changed since ${BASE}:"
-            echo "$CHANGED"
-            echo "need_root=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "No rootfs/userland changes since ${BASE}; reusing ${PREV_TAG}."
-            echo "need_root=false" >> "$GITHUB_OUTPUT"
-          fi
+      - name: Run Goodix host tests
+        run: python3 tests/garnet_goodix_host.py
 
       - name: Install system build dependencies
         env:
@@ -138,14 +90,17 @@ jobs:
           if [ "$NEED_ROOT" = "true" ]; then
             PKGS+=(meson ninja-build liblzfse1 libarchive-tools libplist-dev pkg-config)
           fi
+          installed=false
           for attempt in 1 2 3; do
             if $SUDO timeout 240 apt-get update -q &&
                $SUDO timeout 240 apt-get install -y -q "${PKGS[@]}"; then
+              installed=true
               break
             fi
             echo "apt-get attempt $attempt failed; retrying..."
             sleep $((attempt * 15))
           done
+          test "$installed" = true
           $SUDO rm -rf /var/lib/apt/lists/* || true
           $SUDO ln -sf /usr/lib/x86_64-linux-gnu/libtinfo.so.6 /usr/lib/x86_64-linux-gnu/libtinfo.so.5 || true
 
@@ -330,7 +285,7 @@ jobs:
           cp "$DARWIN_FW/DeviceTree.bin" dist/userland/DeviceTree.bin
           ls -lh dist/userland/root26-darwin.apfs dist/userland/DeviceTree.bin
 
-      - name: Reuse root26-darwin.apfs from previous Release in this repo
+      - name: Reuse verified root26-darwin.apfs from upstream v1
         if: steps.root-plan.outputs.need_root != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -338,11 +293,14 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist/userland
-          echo "Downloading root26-darwin.apfs + DeviceTree.bin from ${GITHUB_REPOSITORY}@${PREV_TAG}"
-          gh release download "$PREV_TAG" -R "$GITHUB_REPOSITORY" \
+          echo "Downloading root26-darwin.apfs + DeviceTree.bin from JosephMontfort/garnet-hackios-27@${PREV_TAG}"
+          gh release download "$PREV_TAG" -R JosephMontfort/garnet-hackios-27 \
             -p "root26-darwin.apfs" -p "DeviceTree.bin" --dir dist/userland --clobber
           test -s dist/userland/root26-darwin.apfs
           test -s dist/userland/DeviceTree.bin
+          printf '%s  %s\n' \
+            662fcb39f2d8c7c0346a140e421bf67cc05300011c0532c6222847eadd5bbf28 dist/userland/root26-darwin.apfs \
+            abece0d87aad2f469d6b6e71df25d52794ecc808832512c91a1ffbfe8e57025e dist/userland/DeviceTree.bin | sha256sum -c -
           ls -lh dist/userland/root26-darwin.apfs dist/userland/DeviceTree.bin
 
       - name: Pack garnet-ios27-dualboot.img and KernelSU module zip
@@ -363,7 +321,7 @@ jobs:
           python3 dist/xnuloader/mkidentity.py --blob dist/userland/identity.blob dist/userland/DeviceTree.bin
           test -s dist/userland/identity.blob
 
-          DUALBOOT_CMDLINE="bootcpu=7 cpufreq=1 ddr=2 ufs=2 launchd_unsecure_cache=1 cpus=8 buttons=1 battery=1 adsp=1 touchscreen=1 sound=4 mic=4 haptic=5 haptic_fifo=0 wifi=1 backlight=2 modem=0 gpu=1 metal=1 metal_gmem=1 metal_ubwc=1 gpu_recover=1 adreno_speed=8 fb_hz=120 adreno_hwcg=1 speaker_probe=2 metal_gmem_binning=1 wallpaper_freeze=1 metal_ccu_assert=1 metal_spike_ms=18 fb_icon_crc=0 metal_diag=10 gov_hint_pct=80 thermal=2 fb_splash_zc=1 th_clear=750 th_trip=830 metal_tile_wfi=0 modem_ab=1 modem_keep_rails=1 mem_banks=2 modem_glink_wait=10 camera=4 modem_ipa=1 metal_fps=1 cpufreq_gov_boot=1 sound_below=0 modem_glink_features=0 mic_din1=0 mic_adc_gain=0 mic_hpf=2 mic_vol=72 bt=2 metal_arcturus=1"
+          DUALBOOT_CMDLINE="bootcpu=7 cpufreq=1 ddr=2 ufs=2 launchd_unsecure_cache=1 cpus=8 buttons=1 battery=1 adsp=1 touchscreen=1 touch_goodix=1 sound=4 mic=4 haptic=5 haptic_fifo=0 wifi=1 backlight=2 modem=0 gpu=1 metal=1 metal_gmem=1 metal_ubwc=1 gpu_recover=1 adreno_speed=8 fb_hz=120 adreno_hwcg=1 speaker_probe=2 metal_gmem_binning=1 wallpaper_freeze=1 metal_ccu_assert=1 metal_spike_ms=18 fb_icon_crc=0 metal_diag=10 gov_hint_pct=80 thermal=2 fb_splash_zc=1 th_clear=750 th_trip=830 metal_tile_wfi=0 modem_ab=1 modem_keep_rails=1 mem_banks=2 modem_glink_wait=10 camera=4 modem_ipa=1 metal_fps=1 cpufreq_gov_boot=1 sound_below=0 modem_glink_features=0 mic_din1=0 mic_adc_gain=0 mic_hpf=2 mic_vol=72 bt=2 metal_arcturus=1"
           CMDLINE="$DUALBOOT_CMDLINE" bash "$PWD/dist/mkdualboot.sh" "$PWD/dist" "$PWD/dist/garnet-ios27-dualboot.img"
           test -s dist/garnet-ios27-dualboot.img
 
@@ -398,13 +356,14 @@ jobs:
           assert not missing, f"missing XNUP entries: {missing}"
           cmdline = entries["cmdline"].rstrip(b"\0").decode("utf-8", "replace")
           assert "cpus=8" in cmdline and "ufs=2" in cmdline, f"unexpected cmdline: {cmdline}"
+          assert "touch_goodix=1" in cmdline.split(), "Goodix opt-in missing"
           print("Verified XNUP entries:", sorted(entries))
           print("Verified misc_bcb: v1 present")
           print("Verified cmdline:", cmdline)
           PY
 
           # Compute sequential release tag/title/zip name before packing so asset filename matches tag.
-          RELEASE_TYPE="${RELEASE_TYPE_IN:-prerelease}"
+          RELEASE_TYPE=prerelease
           if [ "$RELEASE_TYPE" != "release" ] && [ "$RELEASE_TYPE" != "prerelease" ]; then
             RELEASE_TYPE="prerelease"
           fi
@@ -422,8 +381,8 @@ jobs:
             LAST_N=$(printf '%s\n' "$EXISTING_TAGS" | awk '/^pre-[0-9]+$/ { v=substr($0, 5)+0; if (v > m) m=v } END { print m+0 }')
             NEXT_N=$((LAST_N + 1))
             REL_TAG="pre-${NEXT_N}"
-            REL_TITLE="HackiOS Garnet Pre-release ${NEXT_N}"
-            ZIP_NAME="HackiOS-Garnet-DualBoot-${ZIP_VER}-pre.${NEXT_N}.zip"
+            REL_TITLE="HackiOS Garnet Goodix GT9916S experiment ${NEXT_N}"
+            ZIP_NAME="HackiOS-Garnet-Goodix-${ZIP_VER}-pre.${NEXT_N}.zip"
           fi
 
           # Build ONE ready-to-flash KernelSU module zip containing ONLY required runtime files + dualboot image
@@ -449,7 +408,14 @@ jobs:
           ls -lh "dist/release/$ZIP_NAME"
           sha256sum "dist/release/$ZIP_NAME" dist/garnet-ios27-dualboot.img
 
-      - name: Publish GitHub Release (no Actions artifacts)
+      - name: Upload experimental module artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: garnet-goodix-experimental
+          path: dist/release/*.zip
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NEED_ROOT: ${{ steps.root-plan.outputs.need_root }}
@@ -457,7 +423,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "$(printf '%s' "${EXTRA_NOTES:-}" | tr -d '[:space:]')" ]; then
-            NOTES="Initial build"
+            NOTES="Experimental GT9916S CSOT support; compiled but not tested on hardware. No Goodix firmware/config upload. Keep the original module and recovery method."
           else
             NOTES="$EXTRA_NOTES"
           fi
@@ -476,6 +442,7 @@ jobs:
 
           gh release create "${rel_tag}" \
             --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
             --title "${rel_title}" \
             --notes "$NOTES" \
             "${PRERELEASE_ARGS[@]}" \
