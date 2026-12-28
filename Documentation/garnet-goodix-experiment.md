@@ -42,3 +42,8 @@ firmware requests, and health counters. Do not upload proprietary firmware here.
 
 References: existing `drivers/board/goodix.c`, Garnet board.dts, and
 https://github.com/goodix/goodix_ts_berlin (Berlin-D wire format).
+
+If GitHub Actions was disabled when the initial commits were pushed, enable Actions
+in the fork's settings and use the workflow_dispatch UI with the
+`feat/goodix-gt9916s-csot` branch selected, or make a fresh push to that branch.
+The workflow always uses the pinned upstream root assets, and publishes a prerelease.
