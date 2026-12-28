@@ -89,6 +89,97 @@ ft_sleep_ms(uint32_t ms)
 
 static vm_offset_t vddio_reader;        /* the observer channel of PM6150L GPIO3: its status read again by the health log */
 
+/* ---- Goodix VDDIO host-testable ----
+ * PMIC GPIO output status is not a voltage measurement. Linux's SPMI GPIO
+ * driver samples RT_STS only for input-enabled pins; output-only pins use
+ * their configured level. Verify the actual GPIO control registers instead.
+ * Preserve the board's existing VIN selection, and select the register
+ * layout using the peripheral subtype rather than mixing LV/MV and legacy.
+ */
+static bool
+goodix_vddio_configured(const uint8_t cfg[7], bool lv_mv)
+{
+	if (!(cfg[6] & 0x80) || (cfg[5] & 0x30) || !(cfg[5] & 0x03))
+		return false;
+	return lv_mv ? (cfg[0] & 0x03) == 1 && (cfg[4] & 0x8f) == 0x80 :
+	       (cfg[0] & 0x7f) == 0x11;
+}
+
+static bool
+goodix_enable_vddio(vm_offset_t wch, vm_offset_t rch)
+{
+	uint8_t id[2] = { 0 }, before[7] = { 0 }, after[7] = { 0 }, status = 0;
+	const char *err;
+	bool lv_mv;
+	unsigned failed_reg = 0;
+
+	hakios_spmi_lock();
+	err = hakios_spmi_read(rch, 0x04, id, 2);
+	if (!err)
+		err = hakios_spmi_read(rch, 0x40, before, 7);
+	hakios_spmi_unlock();
+	if (err) {
+		printf("garnet-goodix: VDDIO GPIO identification/config read failed: %s\n", err);
+		return false;
+	}
+	if (id[0] != 0x10) {
+		printf("garnet-goodix: VDDIO unexpected peripheral type %#x subtype %#x\n", id[0], id[1]);
+		return false;
+	}
+	switch (id[1]) {
+	case 0x10: case 0x11: case 0x12: case 0x13: case 0x14: case 0x15:
+		lv_mv = true;
+		break;
+	case 0x01: case 0x05: case 0x09: case 0x0d:
+		lv_mv = false;
+		break;
+	default:
+		printf("garnet-goodix: VDDIO unsupported GPIO subtype %#x\n", id[1]);
+		return false;
+	}
+	printf("garnet-goodix: VDDIO before: type=%#x subtype=%#x mode=%#x vin=%#x pull=%#x in=%#x src=%#x drive=%#x en=%#x\n",
+	    id[0], id[1], before[0], before[1], before[2], before[3], before[4], before[5], before[6]);
+
+	/* Do not disturb an already configured, high push-pull output. */
+	if (!goodix_vddio_configured(before, lv_mv)) {
+		const uint8_t regs[] = { 0x42, 0x45, 0x44, 0x40, 0x46 };
+		const uint8_t vals[] = { 0x05, 0x03, 0x80, lv_mv ? 0x01 : 0x11, 0x80 };
+		hakios_spmi_lock();
+		for (unsigned i = 0; i < sizeof(regs); i++) {
+			if (!lv_mv && regs[i] == 0x44)
+				continue; /* legacy uses MODE_CTL, not LV/MV OUT_SOURCE */
+			err = hakios_spmi_write(wch, regs[i], vals[i]);
+			if (err) {
+				failed_reg = regs[i];
+				break;
+			}
+		}
+		hakios_spmi_unlock();
+		if (err) {
+			printf("garnet-goodix: VDDIO write reg %#x failed: %s\n", failed_reg, err);
+			return false;
+		}
+	}
+	ft_sleep_ms(10);
+	hakios_spmi_lock();
+	err = hakios_spmi_read(rch, 0x40, after, 7);
+	const char *status_err = hakios_spmi_read(rch, 0x10, &status, 1);
+	hakios_spmi_unlock();
+	if (err) {
+		printf("garnet-goodix: VDDIO control readback failed: %s\n", err);
+		return false;
+	}
+	const bool configured = goodix_vddio_configured(after, lv_mv) &&
+	    after[1] == before[1];
+	printf("garnet-goodix: VDDIO after: mode=%#x vin=%#x pull=%#x in=%#x src=%#x drive=%#x en=%#x RT_STS=%#x%s, configured=%s\n",
+	    after[0], after[1], after[2], after[3], after[4], after[5], after[6],
+	    status, status_err ? " (read failed)" : "", configured ? "HIGH" : "INVALID");
+	/* A configured high output is not proof of the physical 1.8 V rail;
+	 * the subsequent checksummed SPI version probe must confirm communication. */
+	return configured;
+}
+/* ---- end of Goodix VDDIO host-testable ---- */
+
 static bool
 enable_touch_vddio(void)
 {
@@ -123,6 +214,9 @@ enable_touch_vddio(void)
 		return false;
 	}
 	vddio_reader = rch;
+
+	if (goodix_mode)
+		return goodix_enable_vddio(wch, rch);
 
 	hakios_spmi_lock();
 	(void)hakios_spmi_write(wch, 0x40, 0x11); /* MODE: digital output, out_val=1 */

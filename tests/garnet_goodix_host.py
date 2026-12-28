@@ -157,3 +157,70 @@ with tempfile.TemporaryDirectory() as d:
                     "-Werror", "-fsanitize=undefined", "-fno-sanitize-recover=all",
                     str(c), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
+
+# The first handset test stopped before SPI because RT_STS read low on an
+# output-only PMIC GPIO. Compile the actual VDDIO function against fake SPMI.
+power = src.split("/* ---- Goodix VDDIO host-testable ----", 1)[1]
+power = "/* ---- Goodix VDDIO host-testable ----" + power.split("/* ---- end of Goodix VDDIO host-testable", 1)[0]
+power_harness = r"""
+#include <stdint.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+#include <assert.h>
+typedef uintptr_t vm_offset_t;
+static uint8_t regs[256];
+static unsigned writes, fail_reg, ignored_reg, config_reads;
+static bool locked, fail_status, fail_readback;
+static void hakios_spmi_lock(void) { assert(!locked); locked=true; }
+static void hakios_spmi_unlock(void) { assert(locked); locked=false; }
+static void ft_sleep_ms(unsigned ms) { assert(!locked && ms==10); }
+static const char *hakios_spmi_read(vm_offset_t ch, uint8_t reg, uint8_t *p, uint32_t n) {
+    assert(locked && ch==2);
+    if (reg==0x40 && ++config_reads==2 && fail_readback) return "read error";
+    if (reg==0x10 && fail_status) return "status error";
+    memcpy(p,regs+reg,n); return NULL;
+}
+static const char *hakios_spmi_write(vm_offset_t ch, uint8_t reg, uint8_t val) {
+    assert(locked && ch==1 && reg!=0x41);
+    writes++;
+    if (reg==fail_reg) return "denied";
+    if (reg!=ignored_reg) regs[reg]=val;
+    return NULL;
+}
+static void reset(uint8_t subtype) {
+    memset(regs,0,sizeof(regs));
+    regs[4]=0x10; regs[5]=subtype; regs[0x41]=1;
+    writes=fail_reg=ignored_reg=config_reads=0; fail_status=fail_readback=false;
+}
+"""
+power_tests = r"""
+int main(void) {
+    reset(0x10);
+    assert(goodix_enable_vddio(1,2) && writes==5);
+    assert(regs[0x40]==1 && regs[0x44]==0x80 && regs[0x41]==1 && regs[0x10]==0);
+    writes=0; config_reads=0; fail_status=true;
+    assert(goodix_enable_vddio(1,2) && writes==0);
+    reset(0x09);
+    assert(goodix_enable_vddio(1,2) && writes==4);
+    assert(regs[0x40]==0x11 && regs[0x44]==0 && regs[0x41]==1);
+    reset(0x15); fail_reg=0x44;
+    assert(!goodix_enable_vddio(1,2) && regs[0x46]==0);
+    reset(0x11); ignored_reg=0x44;
+    assert(!goodix_enable_vddio(1,2));
+    reset(0x10); fail_readback=true;
+    assert(!goodix_enable_vddio(1,2));
+    reset(0xff); assert(!goodix_enable_vddio(1,2) && writes==0);
+    reset(0x10); regs[4]=0; assert(!goodix_enable_vddio(1,2) && writes==0);
+    puts("PASS: PMIC GPIO output readback, both subtype layouts, VIN preservation, denied writes, readback mismatch, unsupported GPIO");
+    return 0;
+}
+"""
+with tempfile.TemporaryDirectory() as d:
+    c = Path(d) / "power.c"
+    exe = Path(d) / "power"
+    c.write_text(power_harness + power + power_tests)
+    subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra",
+                    "-Werror", "-fsanitize=undefined", "-fno-sanitize-recover=all",
+                    str(c), "-o", str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)

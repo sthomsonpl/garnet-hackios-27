@@ -1,6 +1,7 @@
-# Garnet GT9916S CSOT experiment 1
+# Garnet GT9916S CSOT experiments
 
-Status: host-tested, not verified on hardware. This is a separate branch, not a
+Status: experiment 1 booted on the target handset but stopped at the VDDIO check;
+experiment 2 is host-tested, touch operation not yet verified on hardware. This is a separate branch, not a
 replacement for upstream FocalTech builds.
 
 Android evidence from the target phone:
@@ -40,7 +41,32 @@ capture logs containing `garnet-goodix:` and `ft3683g:`. Useful first lines:
 selected controller, ROM/PID, IC-info version and length, report address,
 firmware requests, and health counters. Do not upload proprietary firmware here.
 
-References: existing `drivers/board/goodix.c`, Garnet board.dts, and
+## Experiment 2: VDDIO bring-up
+
+The target phone's live Android DT identifies IOVDD (phandle 0x4cf) as
+`touch_vddio`, an active-high fixed 1.8 V regulator controlled by GPIO 3,
+and AVDD (phandle 0x2bd) as `pm6150l_l9` (3.224 V, RPMh `ldoe9`).
+The experiment 1 handset log selected Goodix but reported
+`PM6150L GPIO3 (touch_vddio 1.8V) = LOW (0)`; the thread stopped before SPI.
+
+The legacy VDDIO setup mixed legacy and LV/MV mode-control fields and
+required the real-time GPIO status bit to be high even for an output-only
+pin. Linux's SPMI GPIO driver samples that bit only for input-enabled pins.
+Experiment 2 detects the peripheral type/subtype, preserves the existing
+VIN selection, checks every SPMI write, and verifies output direction,
+level, enable and push-pull drive by control-register readback. The RT_STS
+value remains diagnostic. Configuration readback is not a measurement of
+physical supply voltage; successful Goodix SPI/version probe is still
+required. FocalTech mode retains its previous implementation.
+
+The host test additionally exercises both register layouts, already-high
+outputs, status-read failures, denied writes, read-back mismatch and unknown
+peripheral IDs. Next handset test: capture `garnet-goodix: VDDIO before`,
+`VDDIO after`, and the SPI probe messages.
+
+References: Linux `drivers/pinctrl/qcom/pinctrl-spmi-gpio.c`
+(https://github.com/torvalds/linux/blob/master/drivers/pinctrl/qcom/pinctrl-spmi-gpio.c);
+existing `drivers/board/goodix.c`, Garnet board.dts, and
 https://github.com/goodix/goodix_ts_berlin (Berlin-D wire format).
 
 If GitHub Actions was disabled when the initial commits were pushed, enable Actions
